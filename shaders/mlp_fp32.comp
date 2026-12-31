@@ -4,14 +4,29 @@
 #define USE_SUBGROUP 0
 #endif
 
+#ifndef USE_FP16
+#define USE_FP16 0
+#endif
+
 #if USE_SUBGROUP
 #extension GL_KHR_shader_subgroup_shuffle : require
+#endif
+
+#if USE_FP16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_subgroup_extended_types_float16 : require
+#define FTYPE float16_t
+#define VEC4 f16vec4
+#else
+#define FTYPE float
+#define VEC4 vec4
 #endif
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 layout(std430, binding = 0) readonly buffer InBuf { vec4 data[]; } in_buf;
-layout(std430, binding = 1) readonly buffer WeightBuf { vec4 data[]; } w_buf;
+layout(std430, binding = 1) readonly buffer WeightBuf { VEC4 data[]; } w_buf;
 layout(std430, binding = 2) readonly buffer BiasBuf { float data[]; } b_buf;
 layout(std430, binding = 3) writeonly buffer OutBuf { vec4 data[]; } out_buf;
 
@@ -20,12 +35,12 @@ layout(push_constant) uniform Push {
 	uint out_dim;
 	uint batch;
 	uint apply_relu;
-	uint input_is_i16; // Unused in FP32 shader; keeps push-constant layout identical
+	uint input_is_i16;
 } pc;
 
-// Pre-transposed 16x64 weight tile + 16x64 input tile as [k][vec4] (~8.7 KB SLM)
-shared vec4 sW[16][17];
-shared vec4 sX[16][17];
+// Pre-transposed 16x64 weight tile + 16x64 input tile as [k][vec4]
+shared VEC4 sW[16][17];
+shared VEC4 sX[16][17];
 
 void main() {
 	uint lx = gl_LocalInvocationID.x;
@@ -47,10 +62,19 @@ void main() {
 	uint o2 = o_base + m0 + 2u;
 	uint o3 = o_base + m0 + 3u;
 
-	vec4 acc0 = vec4((o0 < pc.out_dim) ? b_buf.data[o0] : 0.0);
-	vec4 acc1 = vec4((o1 < pc.out_dim) ? b_buf.data[o1] : 0.0);
-	vec4 acc2 = vec4((o2 < pc.out_dim) ? b_buf.data[o2] : 0.0);
-	vec4 acc3 = vec4((o3 < pc.out_dim) ? b_buf.data[o3] : 0.0);
+#if USE_FP16
+	float in_scale = (pc.input_is_i16 != 0u) ? 0.015625 : 1.0;        // 1/64 for L0, 1 for L1/L2
+	float bias_scale = (pc.input_is_i16 != 0u) ? 0.0009765625 : 0.0625; // 1/1024 for L0, 1/16 for L1/L2
+	VEC4 acc0 = VEC4(FTYPE((o0 < pc.out_dim) ? (b_buf.data[o0] * bias_scale) : 0.0));
+	VEC4 acc1 = VEC4(FTYPE((o1 < pc.out_dim) ? (b_buf.data[o1] * bias_scale) : 0.0));
+	VEC4 acc2 = VEC4(FTYPE((o2 < pc.out_dim) ? (b_buf.data[o2] * bias_scale) : 0.0));
+	VEC4 acc3 = VEC4(FTYPE((o3 < pc.out_dim) ? (b_buf.data[o3] * bias_scale) : 0.0));
+#else
+	VEC4 acc0 = VEC4((o0 < pc.out_dim) ? b_buf.data[o0] : 0.0);
+	VEC4 acc1 = VEC4((o1 < pc.out_dim) ? b_buf.data[o1] : 0.0);
+	VEC4 acc2 = VEC4((o2 < pc.out_dim) ? b_buf.data[o2] : 0.0);
+	VEC4 acc3 = VEC4((o3 < pc.out_dim) ? b_buf.data[o3] : 0.0);
+#endif
 
 	for (uint k_base = 0u; k_base < pc.in_dim; k_base += 16u) {
 		uint k_idx = k_base + ly;
@@ -58,62 +82,88 @@ void main() {
 		// 1. Coalesced 16x64 weight load (pre-transposed [in_dim][out_dim/4])
 		sW[ly][lx] = (k_idx < pc.in_dim && o_load_v4 < out_v4)
 			? w_buf.data[k_idx * out_v4 + o_load_v4]
-			: vec4(0.0);
+			: VEC4(FTYPE(0.0));
 
 		// 2. Coalesced 16x64 input load ([in_dim][batch/4])
+#if USE_FP16
+		sX[ly][lx] = (k_idx < pc.in_dim && g_v4 < batch_v4)
+			? VEC4(in_buf.data[k_idx * batch_v4 + g_v4] * in_scale)
+			: VEC4(FTYPE(0.0));
+#else
 		sX[ly][lx] = (k_idx < pc.in_dim && g_v4 < batch_v4)
 			? in_buf.data[k_idx * batch_v4 + g_v4]
-			: vec4(0.0);
+			: VEC4(0.0);
+#endif
 
 		barrier();
 
 		// 3. Register-blocked 4x4 outer-product FMA
 #if USE_SUBGROUP
 		uint k_lane = lx & 7u;
-		vec4 w_lo = sW[k_lane][ly];
-		vec4 w_hi = sW[k_lane + 8u][ly];
+		VEC4 w_lo = sW[k_lane][ly];
+		VEC4 w_hi = sW[k_lane + 8u][ly];
 
 		for (uint k = 0u; k < 8u; ++k) {
-			vec4 x = sX[k][lx];
-			vec4 w = subgroupShuffle(w_lo, k);
-			acc0 = fma(vec4(w.x), x, acc0);
-			acc1 = fma(vec4(w.y), x, acc1);
-			acc2 = fma(vec4(w.z), x, acc2);
-			acc3 = fma(vec4(w.w), x, acc3);
+			VEC4 x = sX[k][lx];
+			VEC4 w = subgroupShuffle(w_lo, k);
+			acc0 = fma(VEC4(w.x), x, acc0);
+			acc1 = fma(VEC4(w.y), x, acc1);
+			acc2 = fma(VEC4(w.z), x, acc2);
+			acc3 = fma(VEC4(w.w), x, acc3);
 		}
 		for (uint k = 0u; k < 8u; ++k) {
-			vec4 x = sX[k + 8u][lx];
-			vec4 w = subgroupShuffle(w_hi, k);
-			acc0 = fma(vec4(w.x), x, acc0);
-			acc1 = fma(vec4(w.y), x, acc1);
-			acc2 = fma(vec4(w.z), x, acc2);
-			acc3 = fma(vec4(w.w), x, acc3);
+			VEC4 x = sX[k + 8u][lx];
+			VEC4 w = subgroupShuffle(w_hi, k);
+			acc0 = fma(VEC4(w.x), x, acc0);
+			acc1 = fma(VEC4(w.y), x, acc1);
+			acc2 = fma(VEC4(w.z), x, acc2);
+			acc3 = fma(VEC4(w.w), x, acc3);
 		}
 #else
 		for (uint k = 0u; k < 16u; ++k) {
-			vec4 x = sX[k][lx];
-			vec4 w = sW[k][ly];
-			acc0 = fma(vec4(w.x), x, acc0);
-			acc1 = fma(vec4(w.y), x, acc1);
-			acc2 = fma(vec4(w.z), x, acc2);
-			acc3 = fma(vec4(w.w), x, acc3);
+			VEC4 x = sX[k][lx];
+			VEC4 w = sW[k][ly];
+			acc0 = fma(VEC4(w.x), x, acc0);
+			acc1 = fma(VEC4(w.y), x, acc1);
+			acc2 = fma(VEC4(w.z), x, acc2);
+			acc3 = fma(VEC4(w.w), x, acc3);
 		}
 #endif
 
 		barrier();
 	}
 
+	vec4 out0 = vec4(acc0);
+	vec4 out1 = vec4(acc1);
+	vec4 out2 = vec4(acc2);
+	vec4 out3 = vec4(acc3);
+
 	if (pc.apply_relu != 0u) {
-		acc0 = clamp(floor(acc0 * 0.00390625), vec4(0.0), vec4(127.0));
-		acc1 = clamp(floor(acc1 * 0.00390625), vec4(0.0), vec4(127.0));
-		acc2 = clamp(floor(acc2 * 0.00390625), vec4(0.0), vec4(127.0));
-		acc3 = clamp(floor(acc3 * 0.00390625), vec4(0.0), vec4(127.0));
+#if USE_FP16
+		float relu_scale = (pc.input_is_i16 != 0u) ? 4.0 : 0.0625;
+		out0 = clamp(floor(out0 * relu_scale), vec4(0.0), vec4(127.0));
+		out1 = clamp(floor(out1 * relu_scale), vec4(0.0), vec4(127.0));
+		out2 = clamp(floor(out2 * relu_scale), vec4(0.0), vec4(127.0));
+		out3 = clamp(floor(out3 * relu_scale), vec4(0.0), vec4(127.0));
+#else
+		out0 = clamp(floor(out0 * 0.00390625), vec4(0.0), vec4(127.0));
+		out1 = clamp(floor(out1 * 0.00390625), vec4(0.0), vec4(127.0));
+		out2 = clamp(floor(out2 * 0.00390625), vec4(0.0), vec4(127.0));
+		out3 = clamp(floor(out3 * 0.00390625), vec4(0.0), vec4(127.0));
+#endif
+	} else {
+#if USE_FP16
+		out0 *= 16.0;
+		out1 *= 16.0;
+		out2 *= 16.0;
+		out3 *= 16.0;
+#endif
 	}
 
 	if (g_v4 < batch_v4) {
-		if (o0 < pc.out_dim) out_buf.data[o0 * batch_v4 + g_v4] = acc0;
-		if (o1 < pc.out_dim) out_buf.data[o1 * batch_v4 + g_v4] = acc1;
-		if (o2 < pc.out_dim) out_buf.data[o2 * batch_v4 + g_v4] = acc2;
-		if (o3 < pc.out_dim) out_buf.data[o3 * batch_v4 + g_v4] = acc3;
+		if (o0 < pc.out_dim) out_buf.data[o0 * batch_v4 + g_v4] = out0;
+		if (o1 < pc.out_dim) out_buf.data[o1 * batch_v4 + g_v4] = out1;
+		if (o2 < pc.out_dim) out_buf.data[o2 * batch_v4 + g_v4] = out2;
+		if (o3 < pc.out_dim) out_buf.data[o3 * batch_v4 + g_v4] = out3;
 	}
 }

@@ -11,6 +11,11 @@
 #include <random>
 #include <vector>
 
+#ifndef USE_FP16
+#define USE_FP16 0
+#endif
+static constexpr const char* VK_FLT_NAME = USE_FP16 ? "FP16" : "FP32";
+
 int main(int argc, char** argv) {
 	if (argc < 2) {
 		std::fprintf(stderr, "Usage: sudo taskset -c 0 %s <iommu_group_num> [pci_bdf]\n", argv[0]);
@@ -156,7 +161,7 @@ int main(int argc, char** argv) {
 			}
 		}
 
-		// Initialize FP32 Vulkan compute engine with the exact same weights, biases, and inputs
+		// Initialize FP32/FP16 Vulkan compute engine with the exact same weights, biases, and inputs
 		VulkanMlp vk_fp32("shaders/mlp_fp32.spv", IN_DIM, H1_DIM, H2_DIM, OUT_DIM, VK_BATCH, true);
 		std::vector<float> w1_f(H1_DIM * IN_DIM), w2_f(H2_DIM * H1_DIM), w3_f(OUT_DIM * H2_DIM);
 		std::vector<float> b1_f(H1_DIM), b2_f(H2_DIM), b3_f(OUT_DIM);
@@ -244,7 +249,7 @@ int main(int argc, char** argv) {
 			vk_gpu_total_us += vk_st.gpu_us;
 		}
 
-		// --- 2b. Intel UHD Vulkan FP32 Benchmark (VK_BATCH) ---
+		// --- 2b. Intel UHD Vulkan FP32/FP16 Benchmark (VK_BATCH) ---
 		double vk_fp32_wall_total_us = 0.0;
 		double vk_fp32_gpu_total_us = 0.0;
 
@@ -257,7 +262,7 @@ int main(int argc, char** argv) {
 			vk_fp32_gpu_total_us += st.gpu_us;
 		}
 
-		// Verify all VK_BATCH lanes for both INT8 and FP32 against CPU reference
+		// Verify all VK_BATCH lanes for both INT8 and FP32/FP16 against CPU reference
 		uint32_t vk_failed_lanes = 0;
 		uint32_t vk_fp32_failed_lanes = 0;
 		for (uint32_t g = 0; g < VK_BATCH; ++g) {
@@ -286,7 +291,15 @@ int main(int argc, char** argv) {
 					sum += static_cast<int32_t>(ref_h2[i]) * static_cast<int32_t>(w3[o * H2_DIM + i]);
 				}
 				if (vk_logits[o * VK_BATCH + g] != sum) int8_ok = false;
-				if (std::lround(vk_fp32_logits[o * VK_BATCH + g]) != sum) fp32_ok = false;
+
+				float got = vk_fp32_logits[o * VK_BATCH + g];
+#if USE_FP16
+				float diff = std::fabs(got - static_cast<float>(sum));
+				float tol = std::max(1024.0f, 0.05f * std::fabs(static_cast<float>(sum)));
+				if (diff > tol) fp32_ok = false;
+#else
+				if (std::lround(got) != sum) fp32_ok = false;
+#endif
 			}
 			if (!int8_ok) ++vk_failed_lanes;
 			if (!fp32_ok) ++vk_fp32_failed_lanes;
@@ -327,14 +340,14 @@ int main(int argc, char** argv) {
 		std::printf("=== Verification ===\n");
 		std::printf("GNA 2.0 failed batches (%u) : %d / %d\n", GNA_BATCH, gna_failed, ITERS);
 		std::printf("Vulkan INT8 failed (%u)     : %u / %u\n", VK_BATCH, vk_failed_lanes, VK_BATCH);
-		std::printf("Vulkan FP32 failed (%u)     : %u / %u\n", VK_BATCH, vk_fp32_failed_lanes, VK_BATCH);
+		std::printf("Vulkan %s failed (%u)     : %u / %u\n", VK_FLT_NAME, VK_BATCH, vk_fp32_failed_lanes, VK_BATCH);
 		std::printf("GNA  g0 logits[0..3]       : %d, %d, %d, %d\n",
 			gna_logits[0 * GNA_BATCH + 0], gna_logits[1 * GNA_BATCH + 0],
 			gna_logits[2 * GNA_BATCH + 0], gna_logits[3 * GNA_BATCH + 0]);
 		std::printf("VK8  g0 logits[0..3]       : %d, %d, %d, %d\n",
 			vk_logits[0 * VK_BATCH + 0], vk_logits[1 * VK_BATCH + 0],
 			vk_logits[2 * VK_BATCH + 0], vk_logits[3 * VK_BATCH + 0]);
-		std::printf("FP32 g0 logits[0..3]       : %.0f, %.0f, %.0f, %.0f\n",
+		std::printf("%s g0 logits[0..3]       : %.0f, %.0f, %.0f, %.0f\n", VK_FLT_NAME,
 			vk_fp32_logits[0 * VK_BATCH + 0], vk_fp32_logits[1 * VK_BATCH + 0],
 			vk_fp32_logits[2 * VK_BATCH + 0], vk_fp32_logits[3 * VK_BATCH + 0]);
 		std::printf("CPU  g0 logits[0..3]       : %d, %d, %d, %d\n\n",
@@ -356,11 +369,11 @@ int main(int argc, char** argv) {
 			std::printf("UHD INT8     (batch %3u, GPU)  : %7.2f us/b  |  %6.2f us/inf | %9.1f inf/s | %6.3f GOPS\n",
 				VK_BATCH, vk_gpu_batch_us, vk_gpu_per_inf_us, 1e6 / vk_gpu_per_inf_us, vk_gpu_gops);
 		}
-		std::printf("UHD FP32     (batch %3u, wall) : %7.2f us/b  |  %6.2f us/inf | %9.1f inf/s | %6.3f GFLOPS\n",
-			VK_BATCH, vk_f_wall_batch_us, vk_f_wall_per_inf_us, 1e6 / vk_f_wall_per_inf_us, vk_f_wall_gflops);
+		std::printf("UHD %s     (batch %3u, wall) : %7.2f us/b  |  %6.2f us/inf | %9.1f inf/s | %6.3f GFLOPS\n",
+			VK_FLT_NAME, VK_BATCH, vk_f_wall_batch_us, vk_f_wall_per_inf_us, 1e6 / vk_f_wall_per_inf_us, vk_f_wall_gflops);
 		if (vk_f_gpu_batch_us > 0.0) {
-			std::printf("UHD FP32     (batch %3u, GPU)  : %7.2f us/b  |  %6.2f us/inf | %9.1f inf/s | %6.3f GFLOPS\n",
-				VK_BATCH, vk_f_gpu_batch_us, vk_f_gpu_per_inf_us, 1e6 / vk_f_gpu_per_inf_us, vk_f_gpu_gflops);
+			std::printf("UHD %s     (batch %3u, GPU)  : %7.2f us/b  |  %6.2f us/inf | %9.1f inf/s | %6.3f GFLOPS\n",
+				VK_FLT_NAME, VK_BATCH, vk_f_gpu_batch_us, vk_f_gpu_per_inf_us, 1e6 / vk_f_gpu_per_inf_us, vk_f_gpu_gflops);
 		}
 	} catch (const std::exception& e) {
 		std::fprintf(stderr, "Error: %s\n", e.what());

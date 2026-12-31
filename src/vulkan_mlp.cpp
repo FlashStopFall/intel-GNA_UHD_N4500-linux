@@ -1,10 +1,15 @@
 #include "vulkan_mlp.h"
 
 #include <chrono>
+#include <cstdint>
 #include <cstring>
 #include <fstream>
 #include <stdexcept>
 #include <vector>
+
+#ifndef USE_FP16
+#define USE_FP16 0
+#endif
 
 namespace {
 
@@ -37,6 +42,33 @@ std::vector<uint32_t> read_spv(const std::string& path) {
 	return code;
 }
 
+#if USE_FP16
+uint16_t float_to_fp16(float f) {
+	uint32_t x = 0;
+	std::memcpy(&x, &f, sizeof(x));
+	uint32_t sign = (x >> 16) & 0x8000u;
+	int32_t exp = static_cast<int32_t>((x >> 23) & 0xFFu) - 127 + 15;
+	uint32_t mant = x & 0x007FFFFFu;
+	if (exp <= 0) {
+		if (exp < -10) return static_cast<uint16_t>(sign);
+		mant = (mant | 0x00800000u) >> (1 - exp);
+		return static_cast<uint16_t>(sign | ((mant + 0x00001000u) >> 13));
+	}
+	if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+	return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | ((mant + 0x00001000u) >> 13));
+}
+
+std::vector<uint16_t> transpose_fp16_scaled(const float* src, uint16_t out_dim, uint16_t in_dim, float scale) {
+	std::vector<uint16_t> dst(static_cast<size_t>(in_dim) * out_dim);
+	for (uint16_t o = 0; o < out_dim; ++o) {
+		for (uint16_t k = 0; k < in_dim; ++k) {
+			dst[static_cast<size_t>(k) * out_dim + o] =
+				float_to_fp16(src[static_cast<size_t>(o) * in_dim + k] * scale);
+		}
+	}
+	return dst;
+}
+#else
 std::vector<float> transpose_fp32(const float* src, uint16_t out_dim, uint16_t in_dim) {
 	std::vector<float> dst(static_cast<size_t>(in_dim) * out_dim);
 	for (uint16_t o = 0; o < out_dim; ++o) {
@@ -46,6 +78,7 @@ std::vector<float> transpose_fp32(const float* src, uint16_t out_dim, uint16_t i
 	}
 	return dst;
 }
+#endif
 
 } // namespace
 
@@ -58,7 +91,7 @@ VulkanMlp::VulkanMlp(const std::string& spv_path,
 	VkApplicationInfo app_info{};
 	app_info.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
 	app_info.pApplicationName = "gna_runner_vk";
-	app_info.apiVersion = VK_API_VERSION_1_1;
+	app_info.apiVersion = VK_API_VERSION_1_2;
 
 	VkInstanceCreateInfo inst_info{};
 	inst_info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
@@ -122,12 +155,32 @@ VulkanMlp::VulkanMlp(const std::string& spv_path,
 	dev_info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
 	dev_info.queueCreateInfoCount = 1;
 	dev_info.pQueueCreateInfos = &qinfo;
+
+#if USE_FP16
+	VkPhysicalDeviceShaderFloat16Int8Features f16_arith{};
+	f16_arith.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
+	f16_arith.shaderFloat16 = VK_TRUE;
+
+	VkPhysicalDevice16BitStorageFeatures f16_storage{};
+	f16_storage.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
+	f16_storage.storageBuffer16BitAccess = VK_TRUE;
+	f16_storage.pNext = &f16_arith;
+
+	if (fp32_mode_) {
+		dev_info.pNext = &f16_storage;
+	}
+#endif
+
 	vk_check(vkCreateDevice(phys_dev_, &dev_info, nullptr, &device_), "vkCreateDevice");
 	vkGetDeviceQueue(device_, queue_family_, 0, &queue_);
 
 	// Create buffers (HOST_VISIBLE | HOST_COHERENT: zero-copy unified memory on Intel UHD)
 	VkDeviceSize in_elem_sz = fp32_mode_ ? sizeof(float) : sizeof(int16_t);
+#if USE_FP16
+	VkDeviceSize w_elem_sz = fp32_mode_ ? sizeof(uint16_t) : sizeof(int8_t);
+#else
 	VkDeviceSize w_elem_sz = fp32_mode_ ? sizeof(float) : sizeof(int8_t);
+#endif
 
 	buf_in_ = create_buffer(static_cast<VkDeviceSize>(in_dim_) * batch_ * in_elem_sz);
 	buf_h1_ = create_buffer(static_cast<VkDeviceSize>(h1_dim_) * batch_ * sizeof(int32_t));
@@ -391,9 +444,15 @@ void VulkanMlp::upload_weights_and_biases_fp32(
 	const float* w1, const float* b1,
 	const float* w2, const float* b2,
 	const float* w3, const float* b3) {
+#if USE_FP16
+	std::vector<uint16_t> w1_t = transpose_fp16_scaled(w1, h1_dim_, in_dim_, 0.0625f);
+	std::vector<uint16_t> w2_t = transpose_fp16_scaled(w2, h2_dim_, h1_dim_, 0.0625f);
+	std::vector<uint16_t> w3_t = transpose_fp16_scaled(w3, out_dim_, h2_dim_, 0.0625f);
+#else
 	std::vector<float> w1_t = transpose_fp32(w1, h1_dim_, in_dim_);
 	std::vector<float> w2_t = transpose_fp32(w2, h2_dim_, h1_dim_);
 	std::vector<float> w3_t = transpose_fp32(w3, out_dim_, h2_dim_);
+#endif
 
 	upload_to_buffer(buf_w1_, w1_t.data(), buf_w1_.size);
 	upload_to_buffer(buf_b1_, b1, buf_b1_.size);
