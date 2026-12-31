@@ -7,13 +7,15 @@ TARGET      := gna_runner
 SHADER_INT8 := shaders/mlp_int8.spv
 SHADER_FP32 := shaders/mlp_fp32.spv
 
+SUBGROUP ?= 1
+
 all: $(SHADER_INT8) $(SHADER_FP32) $(TARGET)
 
 $(SHADER_INT8): shaders/mlp_int8.comp
 	glslangValidator -V $< -o $@
 
 $(SHADER_FP32): shaders/mlp_fp32.comp
-	glslangValidator -V $< -o $@
+	glslangValidator -V --target-env vulkan1.1 -DUSE_SUBGROUP=$(SUBGROUP) $< -o $@
 
 src/gna_vfio.o: src/gna_vfio.cpp include/gna_vfio.h include/gna_hw.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@

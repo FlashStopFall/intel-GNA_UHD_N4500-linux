@@ -1,5 +1,13 @@
 #version 450
 
+#ifndef USE_SUBGROUP
+#define USE_SUBGROUP 0
+#endif
+
+#if USE_SUBGROUP
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
+
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 layout(std430, binding = 0) readonly buffer InBuf { vec4 data[]; } in_buf;
@@ -59,7 +67,29 @@ void main() {
 
 		barrier();
 
-		// 3. Register-blocked 4x4 outer-product FMA (16 FMAs from 2 vec4 SLM reads)
+		// 3. Register-blocked 4x4 outer-product FMA
+#if USE_SUBGROUP
+		uint k_lane = lx & 7u;
+		vec4 w_lo = sW[k_lane][ly];
+		vec4 w_hi = sW[k_lane + 8u][ly];
+
+		for (uint k = 0u; k < 8u; ++k) {
+			vec4 x = sX[k][lx];
+			vec4 w = subgroupShuffle(w_lo, k);
+			acc0 = fma(vec4(w.x), x, acc0);
+			acc1 = fma(vec4(w.y), x, acc1);
+			acc2 = fma(vec4(w.z), x, acc2);
+			acc3 = fma(vec4(w.w), x, acc3);
+		}
+		for (uint k = 0u; k < 8u; ++k) {
+			vec4 x = sX[k + 8u][lx];
+			vec4 w = subgroupShuffle(w_hi, k);
+			acc0 = fma(vec4(w.x), x, acc0);
+			acc1 = fma(vec4(w.y), x, acc1);
+			acc2 = fma(vec4(w.z), x, acc2);
+			acc3 = fma(vec4(w.w), x, acc3);
+		}
+#else
 		for (uint k = 0u; k < 16u; ++k) {
 			vec4 x = sX[k][lx];
 			vec4 w = sW[k][ly];
@@ -68,6 +98,7 @@ void main() {
 			acc2 = fma(vec4(w.z), x, acc2);
 			acc3 = fma(vec4(w.w), x, acc3);
 		}
+#endif
 
 		barrier();
 	}
