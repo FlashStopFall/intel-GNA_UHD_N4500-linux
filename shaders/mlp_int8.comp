@@ -1,0 +1,112 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer InBuf { int data[]; } in_buf;
+layout(std430, binding = 1) readonly buffer WeightBuf { int data[]; } w_buf;
+layout(std430, binding = 2) readonly buffer BiasBuf { int data[]; } b_buf;
+layout(std430, binding = 3) writeonly buffer OutBuf { int data[]; } out_buf;
+
+layout(push_constant) uniform Push {
+	uint in_dim;
+	uint out_dim;
+	uint batch;
+	uint apply_relu;
+	uint input_is_i16;
+} pc;
+
+// 32x16 weight tile + 16x32 input tile in Shared Local Memory (~4.2 KB total)
+shared int sW[32][17];
+shared int sX[16][33];
+
+int load_input(uint k_idx, uint g_idx) {
+	if (k_idx >= pc.in_dim || g_idx >= pc.batch) {
+		return 0;
+	}
+	uint idx = k_idx * pc.batch + g_idx;
+	if (pc.input_is_i16 != 0u) {
+		return bitfieldExtract(in_buf.data[idx >> 1u], int((idx & 1u) * 16u), 16);
+	}
+	return in_buf.data[idx];
+}
+
+void main() {
+	uint lx = gl_LocalInvocationID.x;
+	uint ly = gl_LocalInvocationID.y;
+	uint tid = ly * 16u + lx;
+
+	uint g_base = gl_WorkGroupID.x * 32u;
+	uint o_base = gl_WorkGroupID.y * 32u;
+
+	uint o0 = o_base + ly;
+	uint o1 = o0 + 16u;
+	uint g0 = g_base + lx;
+	uint g1 = g0 + 16u;
+
+	int b0 = (o0 < pc.out_dim) ? b_buf.data[o0] : 0;
+	int b1 = (o1 < pc.out_dim) ? b_buf.data[o1] : 0;
+
+	int acc00 = b0;
+	int acc01 = b0;
+	int acc10 = b1;
+	int acc11 = b1;
+
+	for (uint k_base = 0u; k_base < pc.in_dim; k_base += 16u) {
+		// 1. Cooperatively load 32x16 INT8 weights (128 packed 32-bit words)
+		if (tid < 128u) {
+			uint wm = tid >> 2u;
+			uint wk = (tid & 3u) << 2u;
+			uint o_idx = o_base + wm;
+			uint k_idx = k_base + wk;
+			if (o_idx < pc.out_dim && k_idx < pc.in_dim) {
+				int w_pack = w_buf.data[(o_idx * pc.in_dim + k_idx) >> 2u];
+				sW[wm][wk + 0u] = bitfieldExtract(w_pack, 0, 8);
+				sW[wm][wk + 1u] = bitfieldExtract(w_pack, 8, 8);
+				sW[wm][wk + 2u] = bitfieldExtract(w_pack, 16, 8);
+				sW[wm][wk + 3u] = bitfieldExtract(w_pack, 24, 8);
+			} else {
+				sW[wm][wk + 0u] = 0;
+				sW[wm][wk + 1u] = 0;
+				sW[wm][wk + 2u] = 0;
+				sW[wm][wk + 3u] = 0;
+			}
+		}
+
+		// 2. Cooperatively load 16x32 inputs (coalesced along batch X)
+		uint k_idx = k_base + ly;
+		sX[ly][lx] = load_input(k_idx, g0);
+		sX[ly][lx + 16u] = load_input(k_idx, g1);
+
+		barrier();
+
+		// 3. Register-blocked 2x2 outer-product accumulate
+		for (uint k = 0u; k < 16u; ++k) {
+			int w0 = sW[ly][k];
+			int w1 = sW[ly + 16u][k];
+			int x0 = sX[k][lx];
+			int x1 = sX[k][lx + 16u];
+			acc00 += w0 * x0;
+			acc01 += w0 * x1;
+			acc10 += w1 * x0;
+			acc11 += w1 * x1;
+		}
+
+		barrier();
+	}
+
+	if (pc.apply_relu != 0u) {
+		acc00 = clamp(acc00 >> 8, 0, 127);
+		acc01 = clamp(acc01 >> 8, 0, 127);
+		acc10 = clamp(acc10 >> 8, 0, 127);
+		acc11 = clamp(acc11 >> 8, 0, 127);
+	}
+
+	if (o0 < pc.out_dim) {
+		if (g0 < pc.batch) out_buf.data[o0 * pc.batch + g0] = acc00;
+		if (g1 < pc.batch) out_buf.data[o0 * pc.batch + g1] = acc01;
+	}
+	if (o1 < pc.out_dim) {
+		if (g0 < pc.batch) out_buf.data[o1 * pc.batch + g0] = acc10;
+		if (g1 < pc.batch) out_buf.data[o1 * pc.batch + g1] = acc11;
+	}
+}

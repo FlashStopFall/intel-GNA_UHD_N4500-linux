@@ -1,0 +1,8 @@
+# Build artifacts
+gna_runner
+src/*.o
+shaders/*.spv
+
+# Editor/OS clutter
+*.swp
+*~
