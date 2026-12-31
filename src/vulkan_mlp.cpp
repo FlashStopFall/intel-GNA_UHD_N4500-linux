@@ -37,6 +37,16 @@ std::vector<uint32_t> read_spv(const std::string& path) {
 	return code;
 }
 
+std::vector<float> transpose_fp32(const float* src, uint16_t out_dim, uint16_t in_dim) {
+	std::vector<float> dst(static_cast<size_t>(in_dim) * out_dim);
+	for (uint16_t o = 0; o < out_dim; ++o) {
+		for (uint16_t k = 0; k < in_dim; ++k) {
+			dst[static_cast<size_t>(k) * out_dim + o] = src[static_cast<size_t>(o) * in_dim + k];
+		}
+	}
+	return dst;
+}
+
 } // namespace
 
 VulkanMlp::VulkanMlp(const std::string& spv_path,
@@ -256,13 +266,12 @@ VulkanMlp::VulkanMlp(const std::string& spv_path,
 
 	vkCmdBindPipeline(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_);
 
-	uint32_t tile_x = fp32_mode_ ? 64u : 32u;
-	uint32_t tile_y = fp32_mode_ ? 64u : 32u;
+	uint32_t tile = fp32_mode_ ? 64u : 32u;
 	auto record_layer = [&](int idx, uint32_t in_d, uint32_t out_d, uint32_t relu, uint32_t in_i16) {
 		PushConstants pc{ in_d, out_d, batch_, relu, in_i16 };
 		vkCmdBindDescriptorSets(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 1, &desc_sets_[idx], 0, nullptr);
 		vkCmdPushConstants(cmd_buf_, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-		vkCmdDispatch(cmd_buf_, (batch_ + tile_x - 1u) / tile_x, (out_d + tile_y - 1u) / tile_y, 1u);
+		vkCmdDispatch(cmd_buf_, (batch_ + tile - 1u) / tile, (out_d + tile - 1u) / tile, 1u);
 	};
 
 	VkMemoryBarrier barrier{};
@@ -382,11 +391,15 @@ void VulkanMlp::upload_weights_and_biases_fp32(
 	const float* w1, const float* b1,
 	const float* w2, const float* b2,
 	const float* w3, const float* b3) {
-	upload_to_buffer(buf_w1_, w1, buf_w1_.size);
+	std::vector<float> w1_t = transpose_fp32(w1, h1_dim_, in_dim_);
+	std::vector<float> w2_t = transpose_fp32(w2, h2_dim_, h1_dim_);
+	std::vector<float> w3_t = transpose_fp32(w3, out_dim_, h2_dim_);
+
+	upload_to_buffer(buf_w1_, w1_t.data(), buf_w1_.size);
 	upload_to_buffer(buf_b1_, b1, buf_b1_.size);
-	upload_to_buffer(buf_w2_, w2, buf_w2_.size);
+	upload_to_buffer(buf_w2_, w2_t.data(), buf_w2_.size);
 	upload_to_buffer(buf_b2_, b2, buf_b2_.size);
-	upload_to_buffer(buf_w3_, w3, buf_w3_.size);
+	upload_to_buffer(buf_w3_, w3_t.data(), buf_w3_.size);
 	upload_to_buffer(buf_b3_, b3, buf_b3_.size);
 }
 
