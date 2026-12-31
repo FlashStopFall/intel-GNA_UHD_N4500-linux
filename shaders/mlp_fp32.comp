@@ -2,10 +2,10 @@
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
-layout(std430, binding = 0) readonly buffer InBuf { float data[]; } in_buf;
-layout(std430, binding = 1) readonly buffer WeightBuf { float data[]; } w_buf;
+layout(std430, binding = 0) readonly buffer InBuf { vec4 data[]; } in_buf;
+layout(std430, binding = 1) readonly buffer WeightBuf { vec4 data[]; } w_buf;
 layout(std430, binding = 2) readonly buffer BiasBuf { float data[]; } b_buf;
-layout(std430, binding = 3) writeonly buffer OutBuf { float data[]; } out_buf;
+layout(std430, binding = 3) writeonly buffer OutBuf { vec4 data[]; } out_buf;
 
 layout(push_constant) uniform Push {
 	uint in_dim;
@@ -15,70 +15,79 @@ layout(push_constant) uniform Push {
 	uint input_is_i16; // Unused in FP32 shader; keeps push-constant layout identical
 } pc;
 
-shared float sW[32][17];
-shared float sX[16][33];
+// 64x16 weight tile (transposed as [k][m]) + 16x64 input tile (as [k][n/4] vec4s)
+shared float sW[16][65];
+shared vec4 sX[16][17];
 
 void main() {
 	uint lx = gl_LocalInvocationID.x;
 	uint ly = gl_LocalInvocationID.y;
+	uint tid = ly * 16u + lx;
 
-	uint g_base = gl_WorkGroupID.x * 32u;
-	uint o_base = gl_WorkGroupID.y * 32u;
+	uint in_v4 = pc.in_dim >> 2u;
+	uint batch_v4 = pc.batch >> 2u;
 
-	uint o0 = o_base + ly;
-	uint o1 = o0 + 16u;
-	uint g0 = g_base + lx;
-	uint g1 = g0 + 16u;
+	uint g_base_v4 = gl_WorkGroupID.x * 16u; // 16 vec4s = 64 batch lanes
+	uint o_base = gl_WorkGroupID.y * 64u;
 
-	float b0 = (o0 < pc.out_dim) ? b_buf.data[o0] : 0.0;
-	float b1 = (o1 < pc.out_dim) ? b_buf.data[o1] : 0.0;
+	uint g_v4 = g_base_v4 + lx;
+	uint m0 = ly << 2u;
+	uint o0 = o_base + m0 + 0u;
+	uint o1 = o_base + m0 + 1u;
+	uint o2 = o_base + m0 + 2u;
+	uint o3 = o_base + m0 + 3u;
 
-	float acc00 = b0;
-	float acc01 = b0;
-	float acc10 = b1;
-	float acc11 = b1;
+	vec4 acc0 = vec4((o0 < pc.out_dim) ? b_buf.data[o0] : 0.0);
+	vec4 acc1 = vec4((o1 < pc.out_dim) ? b_buf.data[o1] : 0.0);
+	vec4 acc2 = vec4((o2 < pc.out_dim) ? b_buf.data[o2] : 0.0);
+	vec4 acc3 = vec4((o3 < pc.out_dim) ? b_buf.data[o3] : 0.0);
 
 	for (uint k_base = 0u; k_base < pc.in_dim; k_base += 16u) {
-		// 1. Cooperatively load 32x16 FP32 weights (2 floats per thread)
-		uint wk = k_base + lx;
-		sW[ly][lx] = (o0 < pc.out_dim && wk < pc.in_dim) ? w_buf.data[o0 * pc.in_dim + wk] : 0.0;
-		sW[ly + 16u][lx] = (o1 < pc.out_dim && wk < pc.in_dim) ? w_buf.data[o1 * pc.in_dim + wk] : 0.0;
+		// 1. Cooperatively load 64x16 weights (256 vec4s = 1 vec4 per thread)
+		uint wm = tid >> 2u;
+		uint wk4 = tid & 3u;
+		uint o_idx = o_base + wm;
+		uint k_v4 = (k_base >> 2u) + wk4;
+		vec4 wv = (o_idx < pc.out_dim && k_v4 < in_v4)
+			? w_buf.data[o_idx * in_v4 + k_v4]
+			: vec4(0.0);
+		uint wk = wk4 << 2u;
+		sW[wk + 0u][wm] = wv.x;
+		sW[wk + 1u][wm] = wv.y;
+		sW[wk + 2u][wm] = wv.z;
+		sW[wk + 3u][wm] = wv.w;
 
-		// 2. Cooperatively load 16x32 FP32 inputs (coalesced along batch X)
+		// 2. Cooperatively load 16x64 inputs (256 vec4s = 1 vec4 per thread, coalesced)
 		uint k_idx = k_base + ly;
-		sX[ly][lx] = (k_idx < pc.in_dim && g0 < pc.batch) ? in_buf.data[k_idx * pc.batch + g0] : 0.0;
-		sX[ly][lx + 16u] = (k_idx < pc.in_dim && g1 < pc.batch) ? in_buf.data[k_idx * pc.batch + g1] : 0.0;
+		sX[ly][lx] = (k_idx < pc.in_dim && g_v4 < batch_v4)
+			? in_buf.data[k_idx * batch_v4 + g_v4]
+			: vec4(0.0);
 
 		barrier();
 
-		// 3. Register-blocked 2x2 outer-product FMA
+		// 3. Register-blocked 4x4 outer-product FMA (16 FMAs per k step)
 		for (uint k = 0u; k < 16u; ++k) {
-			float w0 = sW[ly][k];
-			float w1 = sW[ly + 16u][k];
-			float x0 = sX[k][lx];
-			float x1 = sX[k][lx + 16u];
-			acc00 = fma(w0, x0, acc00);
-			acc01 = fma(w0, x1, acc01);
-			acc10 = fma(w1, x0, acc10);
-			acc11 = fma(w1, x1, acc11);
+			vec4 x = sX[k][lx];
+			acc0 = fma(vec4(sW[k][m0 + 0u]), x, acc0);
+			acc1 = fma(vec4(sW[k][m0 + 1u]), x, acc1);
+			acc2 = fma(vec4(sW[k][m0 + 2u]), x, acc2);
+			acc3 = fma(vec4(sW[k][m0 + 3u]), x, acc3);
 		}
 
 		barrier();
 	}
 
 	if (pc.apply_relu != 0u) {
-		acc00 = clamp(floor(acc00 * 0.00390625), 0.0, 127.0);
-		acc01 = clamp(floor(acc01 * 0.00390625), 0.0, 127.0);
-		acc10 = clamp(floor(acc10 * 0.00390625), 0.0, 127.0);
-		acc11 = clamp(floor(acc11 * 0.00390625), 0.0, 127.0);
+		acc0 = clamp(floor(acc0 * 0.00390625), vec4(0.0), vec4(127.0));
+		acc1 = clamp(floor(acc1 * 0.00390625), vec4(0.0), vec4(127.0));
+		acc2 = clamp(floor(acc2 * 0.00390625), vec4(0.0), vec4(127.0));
+		acc3 = clamp(floor(acc3 * 0.00390625), vec4(0.0), vec4(127.0));
 	}
 
-	if (o0 < pc.out_dim) {
-		if (g0 < pc.batch) out_buf.data[o0 * pc.batch + g0] = acc00;
-		if (g1 < pc.batch) out_buf.data[o0 * pc.batch + g1] = acc01;
-	}
-	if (o1 < pc.out_dim) {
-		if (g0 < pc.batch) out_buf.data[o1 * pc.batch + g0] = acc10;
-		if (g1 < pc.batch) out_buf.data[o1 * pc.batch + g1] = acc11;
+	if (g_v4 < batch_v4) {
+		if (o0 < pc.out_dim) out_buf.data[o0 * batch_v4 + g_v4] = acc0;
+		if (o1 < pc.out_dim) out_buf.data[o1 * batch_v4 + g_v4] = acc1;
+		if (o2 < pc.out_dim) out_buf.data[o2 * batch_v4 + g_v4] = acc2;
+		if (o3 < pc.out_dim) out_buf.data[o3 * batch_v4 + g_v4] = acc3;
 	}
 }

@@ -256,11 +256,13 @@ VulkanMlp::VulkanMlp(const std::string& spv_path,
 
 	vkCmdBindPipeline(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_);
 
+	uint32_t tile_x = fp32_mode_ ? 64u : 32u;
+	uint32_t tile_y = fp32_mode_ ? 64u : 32u;
 	auto record_layer = [&](int idx, uint32_t in_d, uint32_t out_d, uint32_t relu, uint32_t in_i16) {
 		PushConstants pc{ in_d, out_d, batch_, relu, in_i16 };
 		vkCmdBindDescriptorSets(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 1, &desc_sets_[idx], 0, nullptr);
 		vkCmdPushConstants(cmd_buf_, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-		vkCmdDispatch(cmd_buf_, (batch_ + 31u) / 32u, (out_d + 31u) / 32u, 1u);
+		vkCmdDispatch(cmd_buf_, (batch_ + tile_x - 1u) / tile_x, (out_d + tile_y - 1u) / tile_y, 1u);
 	};
 
 	VkMemoryBarrier barrier{};

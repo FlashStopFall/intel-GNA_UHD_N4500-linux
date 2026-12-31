@@ -25,7 +25,7 @@ int main(int argc, char** argv) {
 
 		// Independent batch sizes (GNA 2.0 max = 8; tune VK_BATCH here for Intel UHD)
 		constexpr uint8_t GNA_BATCH = 8;
-		constexpr uint32_t VK_BATCH = 256;
+		constexpr uint32_t VK_BATCH = 1536;
 
 		// Network dimensions (256 -> 256 -> 256 -> 128)
 		constexpr uint16_t IN_DIM = 256;
